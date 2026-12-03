@@ -1,0 +1,27 @@
+% The original repository supplied a PDF, without its LaTeX source.
+% Preserve its first nine pages and replace its bibliography with the
+% complete bibliography below, following the new appendix.
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{microtype}
+\usepackage{pdfpages}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+\hypersetup{pdftitle={A Roots-of-Unity Interpretation of Wheel Sieving and Pollard p - 1},pdfauthor={Albert Meyburgh}}
+\setlength{\emergencystretch}{2em}
+\begin{document}
+\includepdf[pages=1-9,pagecommand={},fitpaper=true]{root_unity_wheel_paper.original.pdf}
+\setcounter{page}{10}
+\appendix
+\numberwithin{equation}{section}
+\input{analog_spectral_sieve.tex}
+\section*{Acknowledgment}
+\addcontentsline{toc}{section}{Acknowledgment}
+The author thanks the open-source and computational number theory communities whose sieve,
+primality testing, and primality proving tools inform the implementation perspective taken here.
+\begingroup
+\raggedright
+\input{references.tex}
+\endgroup
+\end{document}
