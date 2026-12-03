@@ -1,0 +1,191 @@
+\section{Analog physical implementations of the spectral wheel}
+\label{sec:analog}
+\noindent\textit{Discussion added December 3, 2026.}
+
+The finite spectral identities in Section~5 also admit physical realizations.
+Electrical currents and coherent optical or acoustic fields add by superposition,
+so their amplitudes can implement the root-of-unity sums directly. The statements
+in the main text about avoiding complex exponentials concern their evaluation on
+conventional digital processors. A dedicated wave device changes the implementation
+cost model, while computing the same wheel mask. This appendix describes possible
+architectures and their limitations; it reports no new hardware experiment or
+measured speedup. The optical experiments cited below are prior work, and the
+other mappings are proposed implementations of the identities.
+
+\subsection{A divisibility comb and a decision margin}
+\label{sec:comb}
+For a base prime $p$, introduce the normalized field
+\begin{equation}
+ A_p(n)=\frac{1}{p}\sum_{a=0}^{p-1}\exp(2\pi ian/p)
+       =\frac{1+c_p(n)}{p}=D_p(n),\qquad n\in\mathbb Z.
+ \label{eq:physical-comb}
+\end{equation}
+The equality is an ideal identity at integer sample positions: all $p$ terms add
+when $p\mid n$, and otherwise cancel. In particular, direct intensity detection is
+possible because $|A_p(n)|^2=D_p(n)$ at those samples. Between integer positions
+the field is generally complex and its intensity is not a binary indicator.
+
+Instead of multiplying the keep factors from Theorem~2, an implementation can add
+nonnegative divisibility outputs:
+\begin{equation}
+ S_B(n)=\sum_{p\in B}|A_p(n)|^2
+       =\#\{p\in B:p\mid n\},\qquad
+ W_M(n)=\mathbf 1_{\{S_B(n)<1/2\}}.
+ \label{eq:physical-score}
+\end{equation}
+Thus the ideal decision gap is between zero and at least one. If a calibrated
+measurement obeys $|\widehat S_B(n)-S_B(n)|<1/2$, thresholding at $1/2$ gives the
+correct wheel decision. This sufficient condition is a bound on the \emph{total}
+error: leakage and background from many prime channels accumulate. Normalizing
+every channel also requires an optical-power or electrical-gain budget; the unit
+gap does not provide a resource-independent signal-to-noise guarantee.
+
+\subsection{Electrical harmonics and periodic pulse summation}
+At integer samples, the imaginary parts in \eqref{eq:physical-comb} cancel. With
+candidate clock frequency $f_s$ and sampling times $t_n=n/f_s$, the voltage
+\begin{equation}
+ v_p(t)=\frac{1}{p}\left[1+\sum_{a=1}^{p-1}
+       \cos\!\left(2\pi\frac{af_s}{p}t\right)\right]
+ \label{eq:electrical-comb}
+\end{equation}
+satisfies $v_p(t_n)=D_p(n)$. A common-reference synthesizer, phase shifters, gain
+elements, and a voltage or current summing node could realize this construction.
+For odd $p$, conjugate terms can be paired at the sample times, replacing the
+sum with $2\sum_{a=1}^{(p-1)/2}\cos(2\pi af_st/p)$; for $p=2$ the expression is
+$(1+\cos(\pi f_st))/2$. These are sampled identities, not equalities between the
+different continuous-time interpolations. Free-running oscillators would
+accumulate phase errors, so frequency locking, sample timing, and periodic
+reinitialization belong to the design.
+
+A simpler mixed-signal alternative represents $D_p$ as a pulse every $p$
+candidate clocks. Exact modulo-$p$ counters can schedule fixed-charge or
+fixed-current pulses, which are integrated and compared with a threshold each
+cycle. Alternatively, LEDs can emit the pulses and a photodiode can add their
+intensities. An empty pulse slot marks a survivor. Here the modular state and
+timing are digital, while summation and readout may be analog. Analog summation
+must be compared with a digital OR of the same pulse outputs, as well as with a
+software wheel.
+
+The proposed TWINKLE device is a relevant historical precedent for optoelectronic
+summation in sieving~\cite{Shamir1999,LenstraShamir2000}. Its periodically flashing
+emitters accumulated contributions to smoothness scores for factoring algorithms;
+the wheel decision in \eqref{eq:physical-score} instead accepts a zero score.
+Historical performance estimates for that different task do not establish a
+speedup for this construction.
+
+\subsection{Spatial Fourier optics}
+A Fourier lens provides a direct spatial implementation. In an idealized
+one-dimensional model, place $p$ equal coherent apertures at positions $aL/p$,
+$0\leq a<p$. Their normalized aperture distribution and Fourier transform are
+\begin{equation}
+ g_p(x)=\frac{1}{p}\sum_{a=0}^{p-1}\delta(x-aL/p),\qquad
+ \widetilde g_p(q)=\frac{1}{p}\sum_{a=0}^{p-1}e^{-2\pi iqaL/p}.
+\end{equation}
+At $q=n/L$, the field equals $\overline{A_p(n)}$. A camera or detector array can
+therefore sample many candidate positions in parallel. Finite aperture width
+adds an envelope, and finite detector area averages over a neighborhood of each
+ideal sample; both effects require calibration and limit the usable field.
+
+The prime channels should be detected separately and their calibrated
+intensities added, or be combined in modes whose cross terms vanish under
+detection. Uncontrolled coherent recombination of different prime channels
+introduces cross terms and no longer implements \eqref{eq:physical-score}.
+Programmable spatial light modulators permit adjustable gratings; fixed masks
+could amortize their fabrication over repeated use.
+
+This direction has close prior art. Petersen et al.~\cite{Petersen2019} describe
+prime sieves through wave superposition and diffraction. Li et
+al.~\cite{Li2020} experimentally demonstrated a related optical Eratosthenes
+sieve using a laser, a spatial light modulator, and a camera, identifying primes
+below $149^2=22{,}201$. Their range was covered through sequential recordings,
+with corrections for pixel discretization and background. This establishes a
+physical precedent, not a new experiment or a throughput result for the present
+paper.
+
+\subsection{Cascaded interferometers and extinction}
+An alternative decision-equivalent construction uses balanced Mach--Zehnder
+interferometers. An ideal stage with phase difference $\phi_p(n)=2\pi n/p$ has
+an output port with power transmission
+\begin{equation}
+ T_p(n)=\sin^2(\pi n/p),\qquad
+ T_B(n)=\prod_{p\in B}T_p(n).
+ \label{eq:cascade-transmission}
+\end{equation}
+Cascading the selected ports gives $T_B(n)=0$ exactly when $\gcd(n,M)>1$ and
+$T_B(n)>0$ otherwise. The transmission is not the binary mask $W_M$: a final
+zero/nonzero decision is still required. Separate independently controlled
+phases are needed to encode the per-prime residues.
+
+The compact cascade trades channel count for dynamic range. Over all wheel
+survivors,
+\begin{equation}
+ \min_{\gcd(n,M)=1}T_B(n)=\prod_{p\in B}\sin^2(\pi/p).
+ \label{eq:cascade-minimum}
+\end{equation}
+Each factor is minimized at residues $\pm1$ modulo $p$, and $n=1$ attains all
+minima simultaneously. For $B=\{2,3,5,7,11,13,17\}$, this product is about
+$7.49\times10^{-6}$, approximately $51.3$ dB below unit transmission before
+insertion losses. Finite extinction can also give nonzero transmission to
+rejected candidates. Shot noise, phase drift, and these losses must therefore
+be assessed against the weakest valid signal. Separate divisibility detection
+followed by summation avoids this particular multiplicative attenuation.
+
+\subsection{Other wave media}
+Acoustic transducers, surface acoustic waves, and vibrating mechanical modes
+could implement the same harmonic superpositions. Petersen et
+al.~\cite{Petersen2019} also discuss a resonator-based encoding. Such mappings
+provide additional physical realizations, but propagation delay, damping,
+dispersion, and transducer calibration remain part of their cost. A bank of
+ordinary resonators with finite linewidth does not by itself supply the exact
+sampled comb: its transfer functions must realize, or approximate with a
+controlled error, the required amplitudes and phases.
+
+\subsection{Factorization, block initialization, and resource scaling}
+Keeping the per-prime factorization can substantially reduce the explicit
+spectral description. A literal construction of \eqref{eq:physical-comb} has
+$\sum_{p\in B}p$ phasor terms before sharing repeated terms or conjugate pairs.
+For the seven primes through $17$, this count is $58$, while $M=510{,}510$.
+For comparison, with Fourier convention
+\begin{equation}
+ \widehat W_M(k)=\frac1M\sum_{r=0}^{M-1}W_M(r)e^{-2\pi ikr/M},
+\end{equation}
+one has $\widehat W_M(k)=c_M(k)/M$. For squarefree $M$, all these coefficients
+are nonzero: writing $g=\gcd(k,M)$ gives
+$c_M(k)=\mu(M/g)\varphi(M)/\varphi(M/g)\ne0$. Thus a fully expanded linear
+Fourier synthesis has $M$ nonzero modes. The count of $58$ is an algebraic term
+count, not a count of complete physical components or a measured hardware
+saving. Detection and thresholding in the factored architecture are nonlinear
+operations, so the two descriptions do not have identical resource models.
+
+Large candidate integers need not be encoded as unbounded physical phases.
+For a block $n=N+j$, compute $r_p=N\bmod p$ digitally and initialize the
+$a$-th tone in channel $p$ at phase $2\pi ar_p/p$. Then
+\begin{equation}
+ A_p(N+j)=\frac1p\sum_{a=0}^{p-1}
+       e^{2\pi iar_p/p}e^{2\pi iaj/p}.
+\end{equation}
+Pulse channels can similarly initialize their counters, and spatial masks can
+encode the corresponding phase shifts. This avoids a phase-precision requirement
+proportional to the bit length of $N$, but leaves the cost of computing and
+loading the residues, resolving the per-prime states, and controlling drift
+across the block. Throughput is also limited by settling time, detector bandwidth,
+conversion, output extraction, and any repeated exposures.
+
+\subsection{Evaluation and computational scope}
+A useful first experiment would implement $B=\{2,3,5,7\}$ and compare every
+decision over complete periods of $210$ with an exact wheel. Larger bases,
+different block offsets, and longer runs should then test phase drift, leakage,
+and the weakest nonzero channel. Report accepted-candidate throughput, total
+energy per processed candidate, initialization and readout costs, calibration
+frequency, and both types of classification error. Meaningful baselines include
+cached gap streams, segmented digital sieves, and exact hardware pulse logic.
+
+For candidate generation, ambiguous measurements should be retained for exact
+digital filtering. Later tests can reject composites that erroneously survive;
+they cannot recover primes already discarded by a false rejection. Claims of
+complete enumeration therefore require an adequate error guarantee, not only a
+low observed error rate. None of these physical mappings provides information
+about primes outside the chosen base, replaces primality testing, or implements
+the modular exponentiation and greatest-common-divisor work in Pollard $p-1$.
+A possible advantage is task-specific physical parallelism or energy efficiency,
+which requires an end-to-end benchmark to establish.
