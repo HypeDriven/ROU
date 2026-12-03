@@ -19,12 +19,13 @@ public static class FactorCommand
             smallSource = $"generated in memory up to {options.SmallPrimeLimit}";
         }
 
-        BigInteger largePrimeLimit = IntegerSqrt(options.Number);
+        BigInteger largePrimeLimit = NumberTheoryMath.IntegerSqrt(options.Number);
         bool largePrimeCacheAutoSkipped = options.UseLargePrimeCache
             && !options.ForceLargePrimeCache
             && largePrimeLimit > AutoLargePrimeCacheLimit;
         string? memoryMappedLargePrimeCachePath = options.UseLargePrimeCache
             && !largePrimeCacheAutoSkipped
+            && largePrimeLimit > int.MaxValue
             && File.Exists(options.LargePrimesFile)
                 ? options.LargePrimesFile
                 : null;
@@ -49,6 +50,10 @@ public static class FactorCommand
             else if (largePrimeCacheAutoSkipped)
             {
                 Console.Error.WriteLine($"Large prime input: auto-skipped because sqrt(n) = {largePrimeLimit} exceeds safe startup limit {AutoLargePrimeCacheLimit}. Use --force-large-prime-cache to scan it anyway.");
+            }
+            else if (largePrimeLimit <= int.MaxValue)
+            {
+                Console.Error.WriteLine($"Large prime input: skipped because sqrt(n) = {largePrimeLimit} <= int.MaxValue.");
             }
             else
             {
@@ -84,7 +89,8 @@ public static class FactorCommand
             new PMinusOneSplitter(rootSchedule, options.PMinusOneBound, options.PMinusOneStage2Bound, random),
             new RhoSplitter(random),
             options.Workers,
-            options.MillerRabinRounds);
+            options.MillerRabinRounds,
+            new EcmSplitter(random));
 
         List<BigInteger> factors = pipeline.Factor(options.Number, options.Quiet, cancellationToken);
 
@@ -110,42 +116,5 @@ public static class FactorCommand
             Console.Error.WriteLine($"Found {factors.Count} factor(s) in {stopwatch.Elapsed}.");
 
         return 0;
-    }
-
-    private static BigInteger IntegerSqrt(BigInteger n)
-    {
-        if (n.Sign < 0)
-            throw new ArgumentOutOfRangeException(nameof(n));
-
-        if (n < 2)
-            return n;
-
-        BigInteger x = BigInteger.One << ((BitLength(n) + 1) / 2);
-
-        while (true)
-        {
-            BigInteger y = (x + n / x) >> 1;
-            if (y >= x)
-                return x;
-            x = y;
-        }
-    }
-
-    private static int BitLength(BigInteger n)
-    {
-        if (n.Sign <= 0)
-            return 0;
-
-        byte[] bytes = n.ToByteArray(isUnsigned: true, isBigEndian: true);
-        int bits = (bytes.Length - 1) * 8;
-        byte top = bytes[0];
-
-        while (top != 0)
-        {
-            bits++;
-            top >>= 1;
-        }
-
-        return bits;
     }
 }

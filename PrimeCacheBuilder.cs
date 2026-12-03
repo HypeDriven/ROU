@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 
 namespace LargePrimeCli;
 
@@ -79,6 +80,12 @@ public sealed record PrimeCacheOptions(
             return null;
         }
 
+        if (string.Equals(Path.GetFullPath(smallOutputPath), Path.GetFullPath(largeOutputPath), StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine("cache --small-out and --large-out must refer to different files.");
+            return null;
+        }
+
         long root = (long)Math.Sqrt(max);
         if (root >= int.MaxValue - 1L)
         {
@@ -115,24 +122,30 @@ Examples:
 
 public static class PrimeCacheBuilder
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private const int WriterBufferSize = 256 * 1024;
+
     public static void Build(PrimeCacheOptions options, CancellationToken cancellationToken = default)
     {
-        string? smallDirectory = Path.GetDirectoryName(options.SmallOutputPath);
+        string smallFullPath = Path.GetFullPath(options.SmallOutputPath);
+        string largeFullPath = Path.GetFullPath(options.LargeOutputPath);
+        if (string.Equals(smallFullPath, largeFullPath, StringComparison.Ordinal))
+            throw new ArgumentException("SmallOutputPath and LargeOutputPath must be different files.");
+
+        string? smallDirectory = Path.GetDirectoryName(smallFullPath);
         if (!string.IsNullOrWhiteSpace(smallDirectory))
             Directory.CreateDirectory(smallDirectory);
 
-        string? largeDirectory = Path.GetDirectoryName(options.LargeOutputPath);
+        string? largeDirectory = Path.GetDirectoryName(largeFullPath);
         if (!string.IsNullOrWhiteSpace(largeDirectory))
             Directory.CreateDirectory(largeDirectory);
 
-        int root = PrimeUtilities.IntegerSquareRoot(options.Max);
-        int[] basePrimes = PrimeUtilities.GenerateSmallPrimes(root);
-
-        using var smallWriter = new StreamWriter(options.SmallOutputPath, append: false);
-        using var largeWriter = new StreamWriter(options.LargeOutputPath, append: false);
-
-        smallWriter.WriteLine($"# primes <= int.MaxValue generated up to {options.Max:0}");
-        largeWriter.WriteLine($"# primes > int.MaxValue generated up to {options.Max:0}");
+        string tempSmallPath = Path.Combine(
+            smallDirectory ?? Directory.GetCurrentDirectory(),
+            $".{Path.GetFileName(smallFullPath)}.{Guid.NewGuid():N}.tmp");
+        string tempLargePath = Path.Combine(
+            largeDirectory ?? Directory.GetCurrentDirectory(),
+            $".{Path.GetFileName(largeFullPath)}.{Guid.NewGuid():N}.tmp");
 
         long smallCount = 0;
         long largeCount = 0;
@@ -140,74 +153,104 @@ public static class PrimeCacheBuilder
         Stopwatch totalTime = Stopwatch.StartNew();
         TimeSpan statsInterval = TimeSpan.FromMinutes(5);
         TimeSpan lastStatsAt = TimeSpan.Zero;
+        bool committed = false;
 
         try
         {
-            for (long low = 2; low <= options.Max; low += options.SegmentSize)
+            using (var smallWriter = new StreamWriter(tempSmallPath, append: false, Utf8NoBom, WriterBufferSize))
+            using (var largeWriter = new StreamWriter(tempLargePath, append: false, Utf8NoBom, WriterBufferSize))
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                smallWriter.WriteLine($"# primes <= int.MaxValue generated up to {options.Max:0}");
+                largeWriter.WriteLine($"# primes > int.MaxValue generated up to {options.Max:0}");
 
-                long high = Math.Min(options.Max, low + options.SegmentSize - 1L);
-                int length = checked((int)(high - low + 1));
-                bool[] composite = new bool[length];
-
-                foreach (int prime in basePrimes)
-                {
-                    long p = prime;
-                    long pSquared = p * p;
-                    if (pSquared > high)
-                        break;
-
-                    long start = Math.Max(pSquared, ((low + p - 1) / p) * p);
-                    for (long multiple = start; multiple <= high; multiple += p)
-                        composite[multiple - low] = true;
-                }
-
-                for (int offset = 0; offset < length; offset++)
-                {
-                    long value = low + offset;
-                    if (value < 2 || composite[offset])
-                        continue;
-
-                    if (value <= int.MaxValue)
+                PrimeUtilities.ProcessPrimeSegments(
+                    minExclusive: 1,
+                    max: options.Max,
+                    segmentSize: options.SegmentSize,
+                    onSmallPrime2: prime2 =>
                     {
-                        smallWriter.WriteLine(value);
+                        smallWriter.WriteLine(prime2);
                         if (options.EmitPrimes)
-                            Console.WriteLine(value);
+                            Console.WriteLine(prime2);
                         smallCount++;
-                    }
-                    else
+                        processedThrough = Math.Max(processedThrough, prime2);
+                    },
+                    onSegment: (low, high, compositeBits, oddLen) =>
                     {
-                        largeWriter.WriteLine(value);
-                        if (options.EmitPrimes)
-                            Console.WriteLine(value);
-                        largeCount++;
-                    }
-                }
+                        for (int idx = 0; idx < oddLen; idx++)
+                        {
+                            if ((compositeBits[idx >> 3] & (1 << (idx & 7))) != 0)
+                                continue;
 
-                processedThrough = high;
+                            long value = low + ((long)idx << 1);
+                            if (value <= int.MaxValue)
+                            {
+                                smallWriter.WriteLine(value);
+                                if (options.EmitPrimes)
+                                    Console.WriteLine(value);
+                                smallCount++;
+                            }
+                            else
+                            {
+                                largeWriter.WriteLine(value);
+                                if (options.EmitPrimes)
+                                    Console.WriteLine(value);
+                                largeCount++;
+                            }
+                        }
 
-                if (options.EmitPrimes)
-                {
-                    if (!options.Quiet)
-                        Console.Error.WriteLine($"Processed through {high}; small={smallCount}, large={largeCount}");
-                }
-                else if (totalTime.Elapsed - lastStatsAt >= statsInterval)
-                {
-                    WriteCacheStats(totalTime.Elapsed, processedThrough, options.Max, smallCount, largeCount);
-                    lastStatsAt = totalTime.Elapsed;
-                }
+                        processedThrough = Math.Min(options.Max, high + 1);
+
+                        if (!options.Quiet)
+                        {
+                            if (options.EmitPrimes)
+                            {
+                                Console.Error.WriteLine($"Processed through {processedThrough}; small={smallCount}, large={largeCount}");
+                            }
+                            else if (totalTime.Elapsed - lastStatsAt >= statsInterval)
+                            {
+                                WriteCacheStats(totalTime.Elapsed, processedThrough, options.Max, smallCount, largeCount);
+                                lastStatsAt = totalTime.Elapsed;
+                            }
+                        }
+                    },
+                    cancellationToken: cancellationToken);
             }
+
+            File.Move(tempSmallPath, smallFullPath, overwrite: true);
+            File.Move(tempLargePath, largeFullPath, overwrite: true);
+            committed = true;
         }
         finally
         {
+            if (!committed)
+            {
+                TryDelete(tempSmallPath);
+                TryDelete(tempLargePath);
+            }
+
             totalTime.Stop();
-            Console.Error.WriteLine($"Cache builder exited after {totalTime.Elapsed}. Processed through {processedThrough} of {options.Max}.");
-            Console.Error.WriteLine($"Cached primes: small={smallCount}, large={largeCount}.");
-            Console.Error.WriteLine($"Average speed: {CalculatePrimesPerHour(totalTime.Elapsed, smallCount + largeCount):N0} primes/hour.");
-            Console.Error.WriteLine($"Memory usage: managed={FormatBytes(GC.GetTotalMemory(forceFullCollection: false))}, working-set={FormatBytes(Process.GetCurrentProcess().WorkingSet64)}.");
-            Console.Error.WriteLine($"Small cache: {options.SmallOutputPath}");
-            Console.Error.WriteLine($"Large cache: {options.LargeOutputPath}");
+            if (!options.Quiet)
+            {
+                Console.Error.WriteLine($"Cache builder exited after {totalTime.Elapsed}. Processed through {processedThrough} of {options.Max}.");
+                Console.Error.WriteLine($"Cached primes: small={smallCount}, large={largeCount}.");
+                Console.Error.WriteLine($"Average speed: {CalculatePrimesPerHour(totalTime.Elapsed, smallCount + largeCount):N0} primes/hour.");
+                Console.Error.WriteLine($"Memory usage: managed={FormatBytes(GC.GetTotalMemory(forceFullCollection: false))}, working-set={FormatBytes(Process.GetCurrentProcess().WorkingSet64)}.");
+                Console.Error.WriteLine($"Small cache: {options.SmallOutputPath}");
+                Console.Error.WriteLine($"Large cache: {options.LargeOutputPath}");
+            }
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch
+        {
         }
     }
 

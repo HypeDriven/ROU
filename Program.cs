@@ -4,11 +4,11 @@ using LargePrimeCli;
 
 if (args.Length > 0 && string.Equals(args[0], "self-test", StringComparison.OrdinalIgnoreCase))
 {
-    using var testCts = CreateCancellationTokenSource();
+    using var cancelScope = new ConsoleCancellationScope();
 
     try
     {
-        return RegressionTests.Run(testCts.Token);
+        return RegressionTests.Run(cancelScope.Token);
     }
     catch (OperationCanceledException)
     {
@@ -37,11 +37,11 @@ if (args.Length > 0 && string.Equals(args[0], "factor", StringComparison.Ordinal
         return 0;
     }
 
-    using var factorCts = CreateCancellationTokenSource();
+    using var cancelScope = new ConsoleCancellationScope();
 
     try
     {
-        return FactorCommand.Run(factorOptions, factorCts.Token);
+        return FactorCommand.Run(factorOptions, cancelScope.Token);
     }
     catch (OperationCanceledException)
     {
@@ -79,11 +79,11 @@ if (args.Length > 0 && string.Equals(args[0], "cache", StringComparison.OrdinalI
         return 0;
     }
 
-    using var cacheCts = CreateCancellationTokenSource();
+    using var cancelScope = new ConsoleCancellationScope();
 
     try
     {
-        PrimeCacheBuilder.Build(cacheOptions, cacheCts.Token);
+        PrimeCacheBuilder.Build(cacheOptions, cancelScope.Token);
         return 0;
     }
     catch (OperationCanceledException)
@@ -111,7 +111,7 @@ if (options.ShowHelp)
     return 0;
 }
 
-using var cts = CreateCancellationTokenSource();
+using var ctsScope = new ConsoleCancellationScope();
 Stopwatch appStopwatch = Stopwatch.StartNew();
 BigInteger largestPrimeFound = BigInteger.Zero;
 int primesFound = 0;
@@ -119,24 +119,19 @@ int primesFound = 0;
 try
 {
     int[] smallPrimes = LoadOrGenerateSmallPrimes(options, out string smallPrimeSource);
-    BigInteger[] largePrimes = PrimeUtilities.LoadLargePrimes(options.LargePrimesFile);
-    string largePrimeSource = File.Exists(options.LargePrimesFile)
-        ? options.LargePrimesFile
-        : "none; cache file not found";
-    var searcher = new LargePrimeSearcher(smallPrimes, largePrimes);
+    var searcher = new LargePrimeSearcher(smallPrimes);
 
     if (!options.Quiet)
     {
-        Console.Error.WriteLine($"Searching for {options.Count} prime(s), {options.Bits} bits, {options.Rounds} Miller-Rabin rounds...");
+        Console.Error.WriteLine($"Searching for {options.Count} prime(s), {options.Bits} bits (Pocklington provable primes for > 62 bits)...");
         Console.Error.WriteLine($"Small prime input: {smallPrimeSource} ({smallPrimes.Length} primes).");
-        Console.Error.WriteLine($"Large prime input: {largePrimeSource} ({largePrimes.Length} primes).");
         Console.Error.WriteLine("Press Ctrl+C to cancel.");
     }
 
     for (int i = 1; i <= options.Count; i++)
     {
         Stopwatch stopwatch = Stopwatch.StartNew();
-        BigInteger prime = await searcher.FindPrimeAsync(options.Bits, options.Rounds, cts.Token);
+        BigInteger prime = await searcher.FindPrimeAsync(options.Bits, options.Rounds, ctsScope.Token);
         stopwatch.Stop();
 
         Console.WriteLine(FormatPrime(prime, options.Format));
@@ -163,31 +158,22 @@ catch (Exception ex)
 finally
 {
     appStopwatch.Stop();
-    if (primesFound > 0)
+    if (!options.Quiet)
     {
-        Console.Error.WriteLine($"App exited after {appStopwatch.Elapsed}. Generated {primesFound} prime(s). Largest generated prime has {BitLength(largestPrimeFound)} bits and value {largestPrimeFound}.");
+        if (primesFound > 0)
+        {
+            Console.Error.WriteLine($"App exited after {appStopwatch.Elapsed}. Generated {primesFound} prime(s). Largest generated prime has {NumberTheoryMath.BitLength(largestPrimeFound)} bits and value {largestPrimeFound}.");
+        }
+        else
+        {
+            Console.Error.WriteLine($"App exited after {appStopwatch.Elapsed}. Generated 0 primes.");
+        }
     }
-    else
-    {
-        Console.Error.WriteLine($"App exited after {appStopwatch.Elapsed}. Generated 0 primes.");
-    }
-}
-
-static CancellationTokenSource CreateCancellationTokenSource()
-{
-    var cts = new CancellationTokenSource();
-    Console.CancelKeyPress += (_, eventArgs) =>
-    {
-        eventArgs.Cancel = true;
-        cts.Cancel();
-    };
-
-    return cts;
 }
 
 static int[] LoadOrGenerateSmallPrimes(CliOptions options, out string source)
 {
-    int[] cachedSmallPrimes = PrimeUtilities.LoadSmallPrimes(options.SmallPrimesFile);
+    int[] cachedSmallPrimes = PrimeUtilities.LoadSmallPrimes(options.SmallPrimesFile, options.SmallPrimeLimit);
     if (cachedSmallPrimes.Length > 0)
     {
         source = options.SmallPrimesFile;
@@ -201,32 +187,52 @@ static int[] LoadOrGenerateSmallPrimes(CliOptions options, out string source)
 static string FormatPrime(BigInteger value, OutputFormat format) => format switch
 {
     OutputFormat.Decimal => value.ToString(),
-    OutputFormat.Hex => "0x" + value.ToString("X"),
+    OutputFormat.Hex => NumberTheoryMath.FormatUnsignedHex(value),
     _ => value.ToString()
 };
-
-static int BitLength(BigInteger value)
-{
-    if (value.Sign <= 0)
-        return 0;
-
-    byte[] bytes = value.ToByteArray(isUnsigned: true, isBigEndian: true);
-    int bits = (bytes.Length - 1) * 8;
-    byte top = bytes[0];
-
-    while (top != 0)
-    {
-        bits++;
-        top >>= 1;
-    }
-
-    return bits;
-}
 
 enum OutputFormat
 {
     Decimal,
     Hex
+}
+
+sealed class ConsoleCancellationScope : IDisposable
+{
+    private readonly CancellationTokenSource _cts = new();
+    private readonly ConsoleCancelEventHandler _handler;
+    private int _disposed;
+
+    public ConsoleCancellationScope()
+    {
+        _handler = (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                try
+                {
+                    _cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        };
+
+        Console.CancelKeyPress += _handler;
+    }
+
+    public CancellationToken Token => _cts.Token;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            Console.CancelKeyPress -= _handler;
+            _cts.Dispose();
+        }
+    }
 }
 
 sealed record CliOptions(
@@ -296,7 +302,7 @@ sealed record CliOptions(
                 case "-f":
                 case "--format":
                     if (++i >= args.Length) return null;
-                    if (!Enum.TryParse(args[i], ignoreCase: true, out format)) return null;
+                    if (!TryParseOutputFormat(args[i], out format)) return null;
                     break;
 
                 case "-q":
@@ -309,6 +315,9 @@ sealed record CliOptions(
                     return null;
             }
         }
+
+        if (help)
+            return new CliOptions(bits, rounds, smallPrimeLimit, count, format, quiet, help, smallPrimesFile, largePrimesFile);
 
         if (bits < 16)
         {
@@ -337,10 +346,28 @@ sealed record CliOptions(
         return new CliOptions(bits, rounds, smallPrimeLimit, count, format, quiet, help, smallPrimesFile, largePrimesFile);
     }
 
+    private static bool TryParseOutputFormat(string text, out OutputFormat format)
+    {
+        if (string.Equals(text, "decimal", StringComparison.OrdinalIgnoreCase))
+        {
+            format = OutputFormat.Decimal;
+            return true;
+        }
+
+        if (string.Equals(text, "hex", StringComparison.OrdinalIgnoreCase))
+        {
+            format = OutputFormat.Hex;
+            return true;
+        }
+
+        format = default;
+        return false;
+    }
+
     public static void PrintUsage()
     {
         Console.WriteLine("""
-LargePrimeCli - generate large probable primes and factor integers
+LargePrimeCli - generate large provable primes and factor integers
 
 Usage:
   dotnet run -- [options]
@@ -350,11 +377,11 @@ Usage:
 
 Options:
   -b, --bits <n>                 Prime bit length (default: 128, min: 16)
-  -r, --rounds <n>               Randomized Miller-Rabin rounds for probable primes (default: 64)
-  -s, --small-prime-limit <n>    Fallback small prime generation limit when no cache exists (default: 10000)
+  -r, --rounds <n>               Miller-Rabin rounds option (default: 64)
+  -s, --small-prime-limit <n>    Small prime filter limit (default: 10000)
   -c, --count <n>                Number of primes to generate (default: 1)
       --small-primes-file <path> Small prime cache file (default: .prime-cache/small-primes.txt)
-      --large-primes-file <path> Large prime cache file (default: .prime-cache/large-primes.txt)
+      --large-primes-file <path> Large prime cache file (accepted for compatibility)
   -f, --format <decimal|hex>     Output format (default: decimal)
   -q, --quiet                    Only print generated prime values to stdout
   -h, --help                     Show this help

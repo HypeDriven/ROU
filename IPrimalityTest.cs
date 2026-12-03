@@ -9,6 +9,7 @@ public interface IPrimalityTest
 
 public sealed class MillerRabinPrimalityTest : IPrimalityTest
 {
+    private static readonly int[] SmallPrimes = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
     private readonly IRandomSource _random;
 
     public MillerRabinPrimalityTest(IRandomSource random)
@@ -19,8 +20,14 @@ public sealed class MillerRabinPrimalityTest : IPrimalityTest
     public bool IsProbablePrime(BigInteger n, int rounds = 32)
     {
         if (n < 2) return false;
-        if (n == 2 || n == 3) return true;
-        if (n.IsEven) return false;
+        if (n <= ulong.MaxValue)
+            return NumberTheoryMath.IsDeterministicPrime64((ulong)n);
+
+        foreach (int p in SmallPrimes)
+        {
+            if (n % p == 0)
+                return false;
+        }
 
         BigInteger d = n - 1;
         int s = 0;
@@ -30,11 +37,10 @@ public sealed class MillerRabinPrimalityTest : IPrimalityTest
             s++;
         }
 
-        int byteLength = n.ToByteArray(isUnsigned: true, isBigEndian: true).Length;
-
+        BigInteger range = n - 3;
         for (int i = 0; i < rounds; i++)
         {
-            BigInteger a = NumberTheoryRandom.Below(_random, n - 3, byteLength) + 2;
+            BigInteger a = NumberTheoryRandom.Below(_random, range) + 2;
             if (!MillerRabinRound(n, d, s, a))
                 return false;
         }
@@ -45,7 +51,8 @@ public sealed class MillerRabinPrimalityTest : IPrimalityTest
     internal static bool MillerRabinBase2(BigInteger n)
     {
         if (n < 2) return false;
-        if (n == 2 || n == 3) return true;
+        if (n <= ulong.MaxValue)
+            return NumberTheoryMath.MillerRabinBase2_64((ulong)n);
         if (n.IsEven) return false;
 
         BigInteger d = n - 1;
@@ -83,19 +90,25 @@ public sealed class MillerRabinPrimalityTest : IPrimalityTest
 
 public sealed class BailliePswPrimalityTest : IPrimalityTest
 {
+    private static readonly int[] SmallPrimes = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+
     public bool IsProbablePrime(BigInteger n, int rounds = 32)
     {
         if (n < 2) return false;
-        foreach (int p in new[] { 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37 })
+
+        foreach (int p in SmallPrimes)
         {
             if (n == p) return true;
             if (n % p == 0) return false;
         }
-        if (n.IsEven) return false;
-        if (IsPerfectSquare(n)) return false;
 
-        return MillerRabinPrimalityTest.MillerRabinBase2(n)
-            && IsStrongLucasSelfridgeProbablePrime(n);
+        if (!MillerRabinPrimalityTest.MillerRabinBase2(n))
+            return false;
+
+        if (IsPerfectSquare(n))
+            return false;
+
+        return IsStrongLucasSelfridgeProbablePrime(n);
     }
 
     private static bool IsStrongLucasSelfridgeProbablePrime(BigInteger n)
@@ -109,7 +122,7 @@ public sealed class BailliePswPrimalityTest : IPrimalityTest
             if (jacobi == -1)
                 break;
             if (jacobi == 0)
-                return false;
+                return Math.Abs(d) == n;
 
             sign = -sign;
             d = sign > 0 ? -d + 2 : -d - 2;
@@ -133,8 +146,8 @@ public sealed class BailliePswPrimalityTest : IPrimalityTest
 
         for (int r = 1; r < s; r++)
         {
-            v = Mod(v * v - 2 * qk, n);
-            qk = Mod(qk * qk, n);
+            v = NumberTheoryMath.Mod(v * v - 2 * qk, n);
+            qk = NumberTheoryMath.Mod(qk * qk, n);
             if (v.IsZero)
                 return true;
         }
@@ -153,14 +166,24 @@ public sealed class BailliePswPrimalityTest : IPrimalityTest
         BigInteger v = 2;
         BigInteger qk = BigInteger.One;
 
-        string bits = k.ToString("B");
-        foreach (char bit in bits)
-        {
-            u = Mod(u * v, modulus);
-            v = Mod(v * v - 2 * qk, modulus);
-            qk = Mod(qk * qk, modulus);
+        int bitLength = NumberTheoryMath.BitLength(k);
+        if (bitLength == 0)
+            return (u, v, qk);
 
-            if (bit == '1')
+        int byteCount = (bitLength + 7) / 8;
+        byte[]? rented = byteCount > 128 ? new byte[byteCount] : null;
+        Span<byte> bytes = rented is not null ? rented : stackalloc byte[byteCount];
+        k.TryWriteBytes(bytes, out int written, isUnsigned: true, isBigEndian: true);
+
+        int firstBitOffset = (written * 8) - bitLength;
+        for (int bitIndex = firstBitOffset; bitIndex < written * 8; bitIndex++)
+        {
+            u = NumberTheoryMath.Mod(u * v, modulus);
+            v = NumberTheoryMath.Mod(v * v - 2 * qk, modulus);
+            qk = NumberTheoryMath.Mod(qk * qk, modulus);
+
+            bool isSet = (bytes[bitIndex >> 3] & (1 << (7 - (bitIndex & 7)))) != 0;
+            if (isSet)
             {
                 BigInteger nextU = p * u + v;
                 BigInteger nextV = discriminant * u + p * v;
@@ -170,9 +193,9 @@ public sealed class BailliePswPrimalityTest : IPrimalityTest
                 if (!nextV.IsEven)
                     nextV += modulus;
 
-                u = Mod(nextU / 2, modulus);
-                v = Mod(nextV / 2, modulus);
-                qk = Mod(qk * q, modulus);
+                u = NumberTheoryMath.Mod(nextU >> 1, modulus);
+                v = NumberTheoryMath.Mod(nextV >> 1, modulus);
+                qk = NumberTheoryMath.Mod(qk * q, modulus);
             }
         }
 
@@ -184,26 +207,26 @@ public sealed class BailliePswPrimalityTest : IPrimalityTest
         if (n <= 0 || n.IsEven)
             throw new ArgumentOutOfRangeException(nameof(n));
 
-        a = Mod(a, n);
+        a = NumberTheoryMath.Mod(a, n);
         int result = 1;
 
-        while (a != 0)
+        while (!a.IsZero)
         {
             while (a.IsEven)
             {
                 a >>= 1;
-                BigInteger nMod8 = n % 8;
+                int nMod8 = (int)(n & 7);
                 if (nMod8 == 3 || nMod8 == 5)
                     result = -result;
             }
 
             (a, n) = (n, a);
-            if (a % 4 == 3 && n % 4 == 3)
+            if (((int)(a & 3)) == 3 && ((int)(n & 3)) == 3)
                 result = -result;
             a %= n;
         }
 
-        return n == 1 ? result : 0;
+        return n == BigInteger.One ? result : 0;
     }
 
     private static bool IsPerfectSquare(BigInteger n)
@@ -211,44 +234,7 @@ public sealed class BailliePswPrimalityTest : IPrimalityTest
         if (n.Sign < 0)
             return false;
 
-        BigInteger root = IntegerSqrt(n);
+        BigInteger root = NumberTheoryMath.IntegerSqrt(n);
         return root * root == n;
-    }
-
-    private static BigInteger IntegerSqrt(BigInteger n)
-    {
-        if (n < 2)
-            return n;
-
-        BigInteger x = BigInteger.One << ((BitLength(n) + 1) / 2);
-
-        while (true)
-        {
-            BigInteger y = (x + n / x) >> 1;
-            if (y >= x)
-                return x;
-            x = y;
-        }
-    }
-
-    private static int BitLength(BigInteger n)
-    {
-        byte[] bytes = n.ToByteArray(isUnsigned: true, isBigEndian: true);
-        int bits = (bytes.Length - 1) * 8;
-        byte top = bytes[0];
-
-        while (top != 0)
-        {
-            bits++;
-            top >>= 1;
-        }
-
-        return bits;
-    }
-
-    private static BigInteger Mod(BigInteger value, BigInteger modulus)
-    {
-        BigInteger result = value % modulus;
-        return result.Sign < 0 ? result + modulus : result;
     }
 }

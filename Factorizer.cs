@@ -1,5 +1,4 @@
-using System.Diagnostics;
-using System.Linq;
+using System.Globalization;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
@@ -130,7 +129,7 @@ public sealed record FactorOptions(
                         return null;
                     }
 
-                    if (!TryParseBigInteger(args[i], out number))
+                    if (!NumberTheoryMath.TryParseUnsignedBigInteger(args[i], out number))
                     {
                         Console.Error.WriteLine($"Invalid number: {args[i]}");
                         return null;
@@ -217,7 +216,7 @@ public sealed record FactorOptions(
     public static void PrintUsage()
     {
         Console.WriteLine("""
-LargePrimeCli factor - factor an integer using cached primes, roots-of-unity/Pollard p-1, and Pollard rho
+LargePrimeCli factor - factor an integer using cached primes, roots-of-unity/Pollard p-1, ECM, and Pollard rho
 
 Usage:
   dotnet run -- factor <number> [options]
@@ -242,6 +241,7 @@ Options:
 
 Examples:
   dotnet run -- factor 8051
+  dotnet run -- factor 0x8051
   dotnet run -- factor 0x1F73 --pminus1-bound 1000000 --pminus1-stage2-bound 10000000
 """);
     }
@@ -251,19 +251,12 @@ Examples:
         long defaultBound = (long)pMinusOneBound * 10L;
         return defaultBound > int.MaxValue ? int.MaxValue : (int)defaultBound;
     }
-
-    private static bool TryParseBigInteger(string text, out BigInteger value)
-    {
-        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-            return BigInteger.TryParse(text[2..], System.Globalization.NumberStyles.AllowHexSpecifier, null, out value);
-
-        return BigInteger.TryParse(text, out value);
-    }
 }
 
 public static class PMinusOneRootScheduleCache
 {
     private const string FormatMarker = "LargePrimeCli.PMinusOneRootSchedule.v1";
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public static long[] LoadOrCreate(string path, int bound, bool quiet)
     {
@@ -284,17 +277,7 @@ public static class PMinusOneRootScheduleCache
             Directory.CreateDirectory(directory);
 
         string hash = ComputeScheduleHash(powers);
-
-        var builder = new StringBuilder();
-        builder.AppendLine($"# format={FormatMarker}");
-        builder.AppendLine($"# bound={bound}");
-        builder.AppendLine($"# count={powers.Length}");
-        builder.AppendLine($"# sha256={hash}");
-        builder.AppendLine("# Pollard p-1 reusable prime-power/root schedule");
-        foreach (long power in powers)
-            builder.AppendLine(power.ToString());
-
-        WriteAtomic(path, builder.ToString());
+        WriteAtomic(path, bound, powers, hash);
 
         if (!quiet)
             Console.Error.WriteLine($"Created P-1 root schedule cache: {path} ({powers.Length} prime powers). SHA-256={hash}");
@@ -302,15 +285,26 @@ public static class PMinusOneRootScheduleCache
         return powers;
     }
 
-    private static void WriteAtomic(string path, string content)
+    private static void WriteAtomic(string path, int bound, long[] powers, string hash)
     {
-        string directory = Path.GetDirectoryName(Path.GetFullPath(path)) ?? Directory.GetCurrentDirectory();
-        string tempPath = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        string fullPath = Path.GetFullPath(path);
+        string directory = Path.GetDirectoryName(fullPath) ?? Directory.GetCurrentDirectory();
+        string tempPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
 
         try
         {
-            File.WriteAllText(tempPath, content, Encoding.UTF8);
-            File.Move(tempPath, path, overwrite: true);
+            using (var writer = new StreamWriter(tempPath, append: false, Utf8NoBom, bufferSize: 64 * 1024))
+            {
+                writer.WriteLine($"# format={FormatMarker}");
+                writer.WriteLine($"# bound={bound}");
+                writer.WriteLine($"# count={powers.Length}");
+                writer.WriteLine($"# sha256={hash}");
+                writer.WriteLine("# Pollard p-1 reusable prime-power/root schedule");
+                foreach (long power in powers)
+                    writer.WriteLine(power);
+            }
+
+            File.Move(tempPath, fullPath, overwrite: true);
         }
         catch
         {
@@ -365,11 +359,11 @@ public static class PMinusOneRootScheduleCache
                         format = value;
                         break;
                     case "bound":
-                        if (int.TryParse(value, out int parsedBound))
+                        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedBound))
                             metadataBound = parsedBound;
                         break;
                     case "count":
-                        if (int.TryParse(value, out int parsedCount))
+                        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedCount))
                             metadataCount = parsedCount;
                         break;
                     case "sha256":
@@ -380,7 +374,7 @@ public static class PMinusOneRootScheduleCache
                 continue;
             }
 
-            if (!long.TryParse(line, out long power) || power < 2)
+            if (!long.TryParse(line, NumberStyles.Integer, CultureInfo.InvariantCulture, out long power) || power < 2)
             {
                 rejectionReason = $"invalid schedule entry: {line}";
                 return [];
@@ -419,17 +413,18 @@ public static class PMinusOneRootScheduleCache
             return [];
         }
 
-        string actualHash = ComputeScheduleHash(powers.ToArray());
+        long[] result = powers.ToArray();
+        string actualHash = ComputeScheduleHash(result);
         if (!string.Equals(metadataHash, actualHash, StringComparison.OrdinalIgnoreCase))
         {
             rejectionReason = "SHA-256 metadata mismatch";
             return [];
         }
 
-        return powers.ToArray();
+        return result;
     }
 
-    private static long[] Build(int bound)
+    internal static long[] Build(int bound)
     {
         int[] primes = PrimeUtilities.GenerateSmallPrimes(bound);
         var powers = new long[primes.Length];
@@ -445,12 +440,20 @@ public static class PMinusOneRootScheduleCache
         return powers;
     }
 
-    private static string ComputeScheduleHash(long[] powers)
+    internal static string ComputeScheduleHash(IEnumerable<long> powers)
     {
-        using SHA256 sha256 = SHA256.Create();
-        string payload = string.Join('\n', powers) + "\n";
-        byte[] hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(payload));
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> buffer = stackalloc byte[32];
+
+        foreach (long power in powers)
+        {
+            power.TryFormat(buffer, out int written, provider: CultureInfo.InvariantCulture);
+            buffer[written++] = (byte)'\n';
+            sha256.AppendData(buffer[..written]);
+        }
+
+        Span<byte> hash = stackalloc byte[32];
+        sha256.GetHashAndReset(hash);
         return Convert.ToHexString(hash);
     }
 }
-

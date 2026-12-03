@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.MemoryMappedFiles;
 using System.Numerics;
 
@@ -10,24 +11,37 @@ public static class PrimeUtilities
         if (max < 2)
             return [];
 
-        if (max >= int.MaxValue - 1)
-            throw new ArgumentOutOfRangeException(nameof(max), $"Prime sieve limit {max:N0} is too large for an in-memory .NET array. Use a smaller --max/--pminus1-bound or a segmented/external cache approach.");
+        if (max == 2)
+            return [2];
 
-        bool[] composite = new bool[max + 1];
-        var primes = new List<int>();
+        int oddCount = ((max - 1) >> 1) + 1;
+        int byteCount = (oddCount + 7) >> 3;
+        byte[] compositeBits = new byte[byteCount];
 
-        for (int n = 2; n <= max; n++)
+        int limit = NumberTheoryMath.IntegerSqrt(max);
+        for (int p = 3; p <= limit; p += 2)
         {
-            if (composite[n])
+            int pk = p >> 1;
+            if ((compositeBits[pk >> 3] & (1 << (pk & 7))) != 0)
                 continue;
 
-            primes.Add(n);
+            long step = (long)p << 1;
+            for (long m = (long)p * p; m <= max; m += step)
+            {
+                int mk = (int)(m >> 1);
+                compositeBits[mk >> 3] |= (byte)(1 << (mk & 7));
+            }
+        }
 
-            if ((long)n * n > max)
-                continue;
+        int estimatedCount = max < 100
+            ? (max / 2) + 1
+            : (int)(max / Math.Max(1.0, Math.Log(max) - 1.1)) + 16;
 
-            for (int multiple = n * n; multiple <= max; multiple += n)
-                composite[multiple] = true;
+        var primes = new List<int>(estimatedCount) { 2 };
+        for (int k = 1; k < oddCount; k++)
+        {
+            if ((compositeBits[k >> 3] & (1 << (k & 7))) == 0)
+                primes.Add((k << 1) + 1);
         }
 
         return primes.ToArray();
@@ -35,76 +49,183 @@ public static class PrimeUtilities
 
     public static IEnumerable<int> EnumeratePrimesSegmented(int minExclusive, int max, int segmentSize = 1_000_000)
     {
+        foreach (long prime in EnumeratePrimesSegmentedLong(minExclusive, max, segmentSize))
+            yield return (int)prime;
+    }
+
+    public static IEnumerable<long> EnumeratePrimesSegmentedLong(
+        long minExclusive,
+        long max,
+        int segmentSize = 1_000_000,
+        CancellationToken cancellationToken = default)
+    {
         if (max < 2 || minExclusive >= max)
             yield break;
 
         if (segmentSize < 1024)
             throw new ArgumentOutOfRangeException(nameof(segmentSize), "Segment size must be at least 1024.");
 
-        int root = IntegerSquareRoot(max);
-        int[] basePrimes = GenerateSmallPrimes(root);
-        long startValue = Math.Max(2L, (long)minExclusive + 1L);
-
-        for (long low = startValue; low <= max; low += segmentSize)
+        if (minExclusive < 2 && max >= 2)
         {
-            long high = Math.Min(max, low + segmentSize - 1L);
-            int length = checked((int)(high - low + 1L));
-            bool[] composite = new bool[length];
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return 2;
+        }
 
-            foreach (int prime in basePrimes)
+        long startOdd = Math.Max(3L, minExclusive + 1L);
+        if ((startOdd & 1L) == 0)
+            startOdd++;
+
+        if (startOdd > max)
+            yield break;
+
+        int root = NumberTheoryMath.IntegerSqrt(max);
+        int[] basePrimes = GenerateSmallPrimes(root);
+
+        int segmentOddCount = Math.Max(512, segmentSize >> 1);
+        long segmentSpan = (long)segmentOddCount << 1;
+        byte[] compositeBits = new byte[(segmentOddCount + 7) >> 3];
+
+        for (long low = startOdd; low <= max; low += segmentSpan)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            long high = Math.Min(max, low + segmentSpan - 2L);
+            if ((high & 1L) == 0)
+                high--;
+
+            if (high < low)
+                break;
+
+            int oddLen = checked((int)(((high - low) >> 1) + 1L));
+            int byteLen = (oddLen + 7) >> 3;
+            Array.Clear(compositeBits, 0, byteLen);
+
+            MarkSegmentComposites(basePrimes, low, high, compositeBits);
+
+            for (int idx = 0; idx < oddLen; idx++)
             {
-                long p = prime;
-                long pSquared = p * p;
-                if (pSquared > high)
-                    break;
-
-                long start = Math.Max(pSquared, ((low + p - 1L) / p) * p);
-                for (long multiple = start; multiple <= high; multiple += p)
-                    composite[multiple - low] = true;
+                if ((compositeBits[idx >> 3] & (1 << (idx & 7))) == 0)
+                    yield return low + ((long)idx << 1);
             }
+        }
+    }
 
-            for (int offset = 0; offset < length; offset++)
+    internal static void ProcessPrimeSegments(
+        long minExclusive,
+        long max,
+        int segmentSize,
+        Action<long, long, byte[], int> onSegment,
+        Action<long> onSmallPrime2,
+        CancellationToken cancellationToken = default)
+    {
+        if (max < 2 || minExclusive >= max)
+            return;
+
+        if (segmentSize < 1024)
+            throw new ArgumentOutOfRangeException(nameof(segmentSize), "Segment size must be at least 1024.");
+
+        if (minExclusive < 2 && max >= 2)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            onSmallPrime2(2);
+        }
+
+        long startOdd = Math.Max(3L, minExclusive + 1L);
+        if ((startOdd & 1L) == 0)
+            startOdd++;
+
+        if (startOdd > max)
+            return;
+
+        int root = NumberTheoryMath.IntegerSqrt(max);
+        int[] basePrimes = GenerateSmallPrimes(root);
+
+        int segmentOddCount = Math.Max(512, segmentSize >> 1);
+        long segmentSpan = (long)segmentOddCount << 1;
+        byte[] compositeBits = new byte[(segmentOddCount + 7) >> 3];
+
+        for (long low = startOdd; low <= max; low += segmentSpan)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            long high = Math.Min(max, low + segmentSpan - 2L);
+            if ((high & 1L) == 0)
+                high--;
+
+            if (high < low)
+                break;
+
+            int oddLen = checked((int)(((high - low) >> 1) + 1L));
+            int byteLen = (oddLen + 7) >> 3;
+            Array.Clear(compositeBits, 0, byteLen);
+
+            MarkSegmentComposites(basePrimes, low, high, compositeBits);
+            onSegment(low, high, compositeBits, oddLen);
+        }
+    }
+
+    private static void MarkSegmentComposites(int[] basePrimes, long low, long high, byte[] compositeBits)
+    {
+        // Skip basePrimes[0] == 2 because only odd values are represented in the bitset.
+        for (int i = 1; i < basePrimes.Length; i++)
+        {
+            long p = basePrimes[i];
+            long pSquared = p * p;
+            if (pSquared > high)
+                break;
+
+            long start = Math.Max(pSquared, ((low + p - 1L) / p) * p);
+            if ((start & 1L) == 0)
+                start += p;
+
+            long step = p << 1;
+            for (long m = start; m <= high; m += step)
             {
-                if (!composite[offset])
-                    yield return checked((int)(low + offset));
+                int idx = (int)((m - low) >> 1);
+                compositeBits[idx >> 3] |= (byte)(1 << (idx & 7));
             }
         }
     }
 
     public static int[] LoadSmallPrimes(string path)
     {
-        if (!File.Exists(path))
-            return [];
-
-        return File.ReadLines(path)
-            .Select(line => line.Trim())
-            .Where(line => line.Length > 0 && !line.StartsWith('#'))
-            .Select(int.Parse)
-            .Where(p => p >= 2)
-            .Distinct()
-            .OrderBy(p => p)
-            .ToArray();
+        return LoadSmallPrimes(path, int.MaxValue);
     }
 
     public static int[] LoadSmallPrimes(string path, int maxPrime)
     {
-        if (!File.Exists(path))
+        if (!File.Exists(path) || maxPrime < 2)
             return [];
 
         var primes = new List<int>();
+        int previous = 0;
+        bool strictlyAscending = true;
+
         foreach (string rawLine in File.ReadLines(path))
         {
-            string line = rawLine.Trim();
-            if (line.Length == 0 || line.StartsWith('#'))
+            ReadOnlySpan<char> line = rawLine.AsSpan().Trim();
+            if (line.IsEmpty || line[0] == '#')
                 continue;
 
-            int prime = int.Parse(line);
+            int prime = int.Parse(line, NumberStyles.Integer, CultureInfo.InvariantCulture);
             if (prime > maxPrime)
-                break;
+            {
+                if (strictlyAscending)
+                    break;
+                continue;
+            }
 
             if (prime >= 2)
+            {
+                if (prime <= previous)
+                    strictlyAscending = false;
+                previous = prime;
                 primes.Add(prime);
+            }
         }
+
+        if (strictlyAscending)
+            return primes.ToArray();
 
         return primes.Distinct().OrderBy(p => p).ToArray();
     }
@@ -114,14 +235,30 @@ public static class PrimeUtilities
         if (!File.Exists(path))
             return [];
 
-        return File.ReadLines(path)
-            .Select(line => line.Trim())
-            .Where(line => line.Length > 0 && !line.StartsWith('#'))
-            .Select(BigInteger.Parse)
-            .Where(p => p > int.MaxValue)
-            .Distinct()
-            .OrderBy(p => p)
-            .ToArray();
+        var primes = new List<BigInteger>();
+        BigInteger previous = BigInteger.Zero;
+        bool strictlyAscending = true;
+
+        foreach (string rawLine in File.ReadLines(path))
+        {
+            ReadOnlySpan<char> line = rawLine.AsSpan().Trim();
+            if (line.IsEmpty || line[0] == '#')
+                continue;
+
+            BigInteger prime = BigInteger.Parse(line, NumberStyles.Integer, CultureInfo.InvariantCulture);
+            if (prime > int.MaxValue)
+            {
+                if (prime <= previous)
+                    strictlyAscending = false;
+                previous = prime;
+                primes.Add(prime);
+            }
+        }
+
+        if (strictlyAscending)
+            return primes.ToArray();
+
+        return primes.Distinct().OrderBy(p => p).ToArray();
     }
 
     public static BigInteger[] LoadLargePrimes(string path, BigInteger maxPrime)
@@ -134,7 +271,10 @@ public static class PrimeUtilities
 
     public static IEnumerable<BigInteger> EnumerateLargePrimesMemoryMapped(string path, BigInteger maxPrime)
     {
-        if (!File.Exists(path))
+        if (maxPrime <= int.MaxValue || !File.Exists(path))
+            yield break;
+
+        if (new FileInfo(path).Length == 0)
             yield break;
 
         using MemoryMappedFile mappedFile = MemoryMappedFile.CreateFromFile(
@@ -158,11 +298,11 @@ public static class PrimeUtilities
 
         while (reader.ReadLine() is { } rawLine)
         {
-            string line = rawLine.Trim();
-            if (line.Length == 0 || line.StartsWith('#'))
+            ReadOnlySpan<char> line = rawLine.AsSpan().Trim();
+            if (line.IsEmpty || line[0] == '#')
                 continue;
 
-            BigInteger prime = BigInteger.Parse(line);
+            BigInteger prime = BigInteger.Parse(line, NumberStyles.Integer, CultureInfo.InvariantCulture);
             if (prime > maxPrime)
                 break;
 
@@ -171,18 +311,5 @@ public static class PrimeUtilities
         }
     }
 
-    public static int IntegerSquareRoot(long n)
-    {
-        if (n < 0)
-            throw new ArgumentOutOfRangeException(nameof(n));
-
-        long root = (long)Math.Sqrt(n);
-        while ((root + 1) <= n / (root + 1)) root++;
-        while (root > n / root) root--;
-
-        if (root > int.MaxValue - 1L)
-            throw new ArgumentOutOfRangeException(nameof(n), $"sqrt({n:N0}) is {root:N0}, which is too large for the current in-memory base-prime sieve.");
-
-        return (int)root;
-    }
+    public static int IntegerSquareRoot(long n) => NumberTheoryMath.IntegerSqrt(n);
 }

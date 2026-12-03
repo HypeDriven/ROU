@@ -6,10 +6,14 @@ public static class RegressionTests
 {
     public static int Run(CancellationToken cancellationToken = default)
     {
+        TestMathAndParsing();
         TestWheel(cancellationToken);
+        TestSievesAndCaches();
         TestPrimality();
+        TestPrimeGeneration(cancellationToken);
         TestRhoSemiprimes(cancellationToken);
         TestRhoRepeatedFactors(cancellationToken);
+        TestEcm(cancellationToken);
         TestFactorization(cancellationToken);
         TestScheduleCache();
         TestPocklington(cancellationToken);
@@ -17,6 +21,31 @@ public static class RegressionTests
 
         Console.Error.WriteLine("Regression tests passed.");
         return 0;
+    }
+
+    private static void TestMathAndParsing()
+    {
+        Assert(PrimeUtilities.IntegerSquareRoot(0) == 0, "IntegerSquareRoot(0) should be 0");
+        Assert(PrimeUtilities.IntegerSquareRoot(1) == 1, "IntegerSquareRoot(1) should be 1");
+        Assert(PrimeUtilities.IntegerSquareRoot(15) == 3, "IntegerSquareRoot(15) should be 3");
+        Assert(PrimeUtilities.IntegerSquareRoot(16) == 4, "IntegerSquareRoot(16) should be 4");
+
+        Assert(NumberTheoryMath.TryParseUnsignedBigInteger("0x8051", out BigInteger hexHighBit) && hexHighBit == 0x8051,
+            "0x8051 must parse as positive 32849");
+        Assert(NumberTheoryMath.TryParseUnsignedBigInteger("0xFF", out BigInteger hexFf) && hexFf == 255,
+            "0xFF must parse as positive 255");
+        Assert(!NumberTheoryMath.TryParseUnsignedBigInteger("0x", out _), "empty 0x must fail parsing");
+        Assert(!NumberTheoryMath.TryParseUnsignedBigInteger("-5", out _), "negative decimal must fail unsigned parsing");
+        Assert(NumberTheoryMath.FormatUnsignedHex(0x8051) == "0x8051", "FormatUnsignedHex(0x8051) should not have leading zero");
+        Assert(NumberTheoryMath.FormatUnsignedHex(0) == "0x0", "FormatUnsignedHex(0) should be 0x0");
+
+        IRandomSource rng = new DeterministicRandomSource(77);
+        BigInteger boundary = (BigInteger.One << 64) + BigInteger.One;
+        for (int i = 0; i < 64; i++)
+        {
+            BigInteger sample = NumberTheoryRandom.Below(rng, boundary);
+            Assert(sample >= 0 && sample < boundary, "NumberTheoryRandom.Below out of range");
+        }
     }
 
     private static void TestWheel(CancellationToken cancellationToken)
@@ -34,6 +63,41 @@ public static class RegressionTests
 
         BigInteger[] wrap = wheel.Generate(23, cancellationToken).Take(5).ToArray();
         AssertSequence([23, 29, 31, 37, 41], wrap, "wheel gap sequence wrap");
+
+        ulong[] u64Wrap = wheel.GenerateUInt64(23, cancellationToken).Take(5).ToArray();
+        AssertSequence([23UL, 29UL, 31UL, 37UL, 41UL], u64Wrap, "wheel uint64 gap sequence wrap");
+    }
+
+    private static void TestSievesAndCaches()
+    {
+        int[] direct = PrimeUtilities.GenerateSmallPrimes(5_000);
+        int[] segmented = PrimeUtilities.EnumeratePrimesSegmented(0, 5_000, segmentSize: 1024).ToArray();
+        AssertSequence(direct, segmented, "segmented sieve matches direct sieve");
+
+        int[] subRange = PrimeUtilities.EnumeratePrimesSegmented(100, 500, segmentSize: 1024).ToArray();
+        int[] expectedSubRange = direct.Where(p => p > 100 && p <= 500).ToArray();
+        AssertSequence(expectedSubRange, subRange, "segmented sieve subrange");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "LargePrimeCli-sieve-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string emptyFile = Path.Combine(tempDir, "empty.txt");
+            File.WriteAllText(emptyFile, string.Empty);
+            Assert(!PrimeUtilities.EnumerateLargePrimesMemoryMapped(emptyFile, (BigInteger)10_000_000_000L).Any(),
+                "empty memory-mapped large prime file should yield no primes");
+
+            string smallOut = Path.Combine(tempDir, "small.txt");
+            string largeOut = Path.Combine(tempDir, "large.txt");
+            var cacheOptions = new PrimeCacheOptions(1_000, smallOut, largeOut, 1024, Quiet: true, ShowHelp: false, EmitPrimes: false);
+            PrimeCacheBuilder.Build(cacheOptions);
+            int[] loaded = PrimeUtilities.LoadSmallPrimes(smallOut);
+            AssertSequence(PrimeUtilities.GenerateSmallPrimes(1_000), loaded, "PrimeCacheBuilder output");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     private static void TestPrimality()
@@ -65,11 +129,25 @@ public static class RegressionTests
         }
 
         ulong[] deterministic64Primes = [18_446_744_073_709_551_557UL, 18_446_744_073_709_551_533UL];
-        ulong[] deterministic64Composites = [18_446_744_073_709_551_615UL, 18_446_744_073_709_551_555UL];
+        ulong[] deterministic64Composites = [18_446_744_073_709_551_615UL, 18_446_744_073_709_551_555UL, 341_550_071_728_321UL];
         foreach (ulong p in deterministic64Primes)
-            Assert(IsPrime64Deterministic(p), $"deterministic 64-bit path rejected {p}");
+            Assert(LargePrimeSearcher.IsDeterministicPrime64(p), $"deterministic 64-bit path rejected {p}");
         foreach (ulong n in deterministic64Composites)
-            Assert(!IsPrime64Deterministic(n), $"deterministic 64-bit path accepted {n}");
+            Assert(!LargePrimeSearcher.IsDeterministicPrime64(n), $"deterministic 64-bit path accepted {n}");
+    }
+
+    private static void TestPrimeGeneration(CancellationToken cancellationToken)
+    {
+        int[] smallPrimes = PrimeUtilities.GenerateSmallPrimes(1_000);
+        var searcher = new LargePrimeSearcher(smallPrimes, random: new DeterministicRandomSource(999));
+        var bpsw = new BailliePswPrimalityTest();
+
+        foreach (int bits in new[] { 16, 32, 62, 64, 96 })
+        {
+            BigInteger prime = searcher.FindPrimeAsync(bits, millerRabinRounds: 16, cancellationToken).GetAwaiter().GetResult();
+            Assert(NumberTheoryMath.BitLength(prime) == bits, $"generated prime expected {bits} bits, got {NumberTheoryMath.BitLength(prime)}");
+            Assert(bpsw.IsProbablePrime(prime), $"generated {bits}-bit value {prime} failed Baillie-PSW");
+        }
     }
 
     private static void TestRhoSemiprimes(CancellationToken cancellationToken)
@@ -101,9 +179,21 @@ public static class RegressionTests
             AssertRhoSplits(n, cancellationToken);
     }
 
+    private static void TestEcm(CancellationToken cancellationToken)
+    {
+        var ecm = new EcmSplitter(new DeterministicRandomSource(2026), curves: 24);
+        BigInteger n = (BigInteger)4_294_967_311 * 4_294_967_357;
+        BigInteger d = ecm.Split(n, cancellationToken, workers: 2);
+        Assert(d > 1 && d < n && n % d == 0, $"ECM failed to split {n} (got {d})");
+    }
+
     private static void TestFactorization(CancellationToken cancellationToken)
     {
+        Assert(RunPipeline(0, workers: 1, cancellationToken).Count == 0, "Factor(0) should return empty list");
+        Assert(RunPipeline(1, workers: 1, cancellationToken).Count == 0, "Factor(1) should return empty list");
+
         AssertFactors(8051, [83, 97], workers: 1, cancellationToken);
+        AssertFactors(0x8051, [107, 307], workers: 1, cancellationToken);
         AssertFactors(101, [101], workers: 1, cancellationToken);
         AssertFactors(BigInteger.Pow(2, 12), Enumerable.Repeat((BigInteger)2, 12), workers: 1, cancellationToken);
         AssertFactors(BigInteger.Pow(3, 8), Enumerable.Repeat((BigInteger)3, 8), workers: 1, cancellationToken);
@@ -137,12 +227,12 @@ public static class RegressionTests
             Assert(built.Length > 0 && File.Exists(missing), "missing schedule cache was not built");
 
             string staleBound = Path.Combine(directory, "stale-bound.txt");
-            WriteSchedule(staleBound, bound: 5, count: 3, hash: ScheduleHash([2, 3, 5]), [2, 3, 5]);
+            WriteSchedule(staleBound, bound: 5, count: 3, hash: PMinusOneRootScheduleCache.ComputeScheduleHash([2, 3, 5]), [2, 3, 5]);
             PMinusOneRootScheduleCache.LoadOrCreate(staleBound, 7, quiet: true);
             Assert(File.ReadAllText(staleBound).Contains("# bound=7"), "stale schedule bound was not rejected and rebuilt");
 
             string badCount = Path.Combine(directory, "bad-count.txt");
-            WriteSchedule(badCount, bound: 7, count: 99, hash: ScheduleHash([4, 3, 5, 7]), [4, 3, 5, 7]);
+            WriteSchedule(badCount, bound: 7, count: 99, hash: PMinusOneRootScheduleCache.ComputeScheduleHash([4, 3, 5, 7]), [4, 3, 5, 7]);
             PMinusOneRootScheduleCache.LoadOrCreate(badCount, 7, quiet: true);
             Assert(File.ReadAllText(badCount).Contains("# count=4"), "bad schedule count was not rejected and rebuilt");
 
@@ -168,6 +258,7 @@ public static class RegressionTests
         var prover = new PocklingtonPrimalityProver(new DeterministicRandomSource(2468));
         Assert(prover.TryProve(101, cancellationToken, out PocklingtonProof proof101), "failed to prove 101 with Pocklington");
         Assert(proof101.Steps.Count > 0, "Pocklington proof for 101 had no steps");
+        Assert(proof101.Steps.Count == proof101.Steps.Distinct().Count(), "Pocklington proof contained duplicate steps");
         Assert(prover.TryProve(1_000_003, cancellationToken, out _), "failed to prove 1000003 with Pocklington");
         Assert(!prover.TryProve(8051, cancellationToken, out _), "Pocklington proved composite 8051");
     }
@@ -230,76 +321,12 @@ public static class RegressionTests
         var pipeline = new FactorizationPipeline(
             new TrialDivider([2, 3, 5, 7], [], null, 0),
             new MillerRabinPrimalityTest(random),
-            new PMinusOneSplitter(PowersForBound(pMinusOneStage1Bound), pMinusOneStage1Bound, pMinusOneStage2Bound, random),
+            new PMinusOneSplitter(PMinusOneRootScheduleCache.Build(pMinusOneStage1Bound), pMinusOneStage1Bound, pMinusOneStage2Bound, random),
             new RhoSplitter(random),
             workers,
             millerRabinRounds: 16);
 
-        TextWriter originalOut = Console.Out;
-        using var capturedOut = new StringWriter();
-        Console.SetOut(capturedOut);
-        try
-        {
-            return pipeline.Factor(input, quiet: true, cancellationToken);
-        }
-        finally
-        {
-            Console.SetOut(originalOut);
-        }
-    }
-
-    private static long[] PowersForBound(int bound)
-    {
-        return PrimeUtilities.GenerateSmallPrimes(bound)
-            .Select(p =>
-            {
-                long power = p;
-                while (power <= bound / p)
-                    power *= p;
-                return power;
-            })
-            .ToArray();
-    }
-
-    private static bool IsPrime64Deterministic(ulong n)
-    {
-        if (n < 2) return false;
-        foreach (ulong p in new ulong[] { 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37 })
-        {
-            if (n == p) return true;
-            if (n % p == 0) return false;
-        }
-
-        ulong d = n - 1;
-        int s = 0;
-        while ((d & 1) == 0)
-        {
-            d >>= 1;
-            s++;
-        }
-
-        foreach (ulong a in new ulong[] { 2, 3, 5, 7, 11, 13, 17 })
-        {
-            if (a >= n) continue;
-            BigInteger x = BigInteger.ModPow(a, d, n);
-            if (x == 1 || x == n - 1) continue;
-
-            bool passed = false;
-            for (int r = 1; r < s; r++)
-            {
-                x = (x * x) % n;
-                if (x == n - 1)
-                {
-                    passed = true;
-                    break;
-                }
-            }
-
-            if (!passed)
-                return false;
-        }
-
-        return true;
+        return pipeline.Factor(input, onFactorFound: null, cancellationToken);
     }
 
     private static void WriteSchedule(string path, int bound, int count, string hash, IEnumerable<long> powers)
@@ -311,14 +338,6 @@ public static class RegressionTests
         writer.WriteLine($"# sha256={hash}");
         foreach (long power in powers)
             writer.WriteLine(power);
-    }
-
-    private static string ScheduleHash(IEnumerable<long> powers)
-    {
-        using var sha256 = System.Security.Cryptography.SHA256.Create();
-        string payload = string.Join('\n', powers) + "\n";
-        byte[] hash = sha256.ComputeHash(System.Text.Encoding.UTF8.GetBytes(payload));
-        return Convert.ToHexString(hash);
     }
 
     private static void Assert(bool condition, string message)

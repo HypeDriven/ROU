@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Numerics;
 
 namespace LargePrimeCli;
@@ -11,13 +12,22 @@ public sealed record PocklingtonProof(BigInteger N, IReadOnlyList<PocklingtonPro
 
 public sealed class PocklingtonPrimalityProver
 {
+    private const int SmallTrialPrimeLimit = 10_000;
+    private const int ProofPMinusOneBound = 2_000;
+    private const int ProofPMinusOneStage2Bound = 10_000;
+
+    private static readonly int[] SmallPrimes = PrimeUtilities.GenerateSmallPrimes(SmallTrialPrimeLimit);
+    private static readonly long[] ProofPMinusOneSchedule = PMinusOneRootScheduleCache.Build(ProofPMinusOneBound);
+
     private readonly IPrimalityTest _probablePrimeTest;
+    private readonly PMinusOneSplitter _pMinusOneSplitter;
     private readonly RhoSplitter _rhoSplitter;
-    private readonly Dictionary<BigInteger, PocklingtonProof> _proofCache = new();
+    private readonly ConcurrentDictionary<BigInteger, PocklingtonProof> _proofCache = new();
 
     public PocklingtonPrimalityProver(IRandomSource random)
     {
         _probablePrimeTest = new BailliePswPrimalityTest();
+        _pMinusOneSplitter = new PMinusOneSplitter(ProofPMinusOneSchedule, ProofPMinusOneBound, ProofPMinusOneStage2Bound, random);
         _rhoSplitter = new RhoSplitter(random);
     }
 
@@ -56,38 +66,128 @@ public sealed class PocklingtonPrimalityProver
             return false;
         }
 
-        BigInteger remaining = n - 1;
+        BigInteger nMinusOne = n - BigInteger.One;
+        BigInteger targetSqrt = NumberTheoryMath.IntegerSqrt(n);
         BigInteger provenProduct = BigInteger.One;
+        var provenPrimes = new HashSet<BigInteger>();
+        var seenSteps = new HashSet<PocklingtonProofStep>();
         var steps = new List<PocklingtonProofStep>();
 
-        foreach (var group in FactorForProof(remaining, cancellationToken)
-            .GroupBy(x => x)
-            .OrderByDescending(g => g.Key))
+        bool AcceptPrimeFactor(BigInteger q, int exponent)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (!provenPrimes.Contains(q))
+            {
+                if (!TryProveInternal(q, cancellationToken, out PocklingtonProof qProof))
+                    return false;
 
-            BigInteger q = group.Key;
-            int exponent = group.Count();
+                if (!TryFindWitness(n, q, out BigInteger witness))
+                    return false;
 
-            if ((n - 1) % q != 0)
-                continue;
+                foreach (PocklingtonProofStep subStep in qProof.Steps)
+                {
+                    if (seenSteps.Add(subStep))
+                        steps.Add(subStep);
+                }
 
-            if (!TryProveInternal(q, cancellationToken, out PocklingtonProof qProof))
-                continue;
+                var step = new PocklingtonProofStep(n, q, witness);
+                if (seenSteps.Add(step))
+                    steps.Add(step);
 
-            if (!TryFindWitness(n, q, out BigInteger witness))
-                continue;
+                provenPrimes.Add(q);
+            }
 
-            steps.AddRange(qProof.Steps);
-            steps.Add(new PocklingtonProofStep(n, q, witness));
             for (int i = 0; i < exponent; i++)
                 provenProduct *= q;
 
-            if (provenProduct > IntegerSqrt(n))
+            return provenProduct > targetSqrt;
+        }
+
+        // Phase 1: Fast trial division with cached small primes and early exit.
+        BigInteger remaining = nMinusOne;
+        BigInteger trialLimit = NumberTheoryMath.IntegerSqrt(remaining);
+
+        foreach (int p in SmallPrimes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (p > trialLimit)
+                break;
+
+            BigInteger bp = p;
+            (BigInteger quotient, BigInteger remainder) = BigInteger.DivRem(remaining, bp);
+            if (!remainder.IsZero)
+                continue;
+
+            int exponent = 0;
+            do
+            {
+                exponent++;
+                remaining = quotient;
+                if (remaining == BigInteger.One)
+                    break;
+
+                (quotient, remainder) = BigInteger.DivRem(remaining, bp);
+            }
+            while (remainder.IsZero);
+
+            if (AcceptPrimeFactor(bp, exponent))
             {
                 proof = new PocklingtonProof(n, steps);
                 _proofCache[n] = proof;
                 return true;
+            }
+
+            if (remaining == BigInteger.One)
+                break;
+
+            trialLimit = NumberTheoryMath.IntegerSqrt(remaining);
+        }
+
+        // Phase 2: Incrementally factor remaining cofactor and stop as soon as provenProduct > sqrt(n).
+        if (remaining > BigInteger.One)
+        {
+            var stack = new Stack<BigInteger>();
+            stack.Push(remaining);
+
+            while (stack.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                BigInteger value = stack.Pop();
+                if (value <= BigInteger.One)
+                    continue;
+
+                if (_probablePrimeTest.IsProbablePrime(value))
+                {
+                    if (AcceptPrimeFactor(value, 1))
+                    {
+                        proof = new PocklingtonProof(n, steps);
+                        _proofCache[n] = proof;
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                BigInteger divisor = _pMinusOneSplitter.Split(value, cancellationToken);
+                if (divisor <= BigInteger.One || divisor >= value || value % divisor != 0)
+                    divisor = _rhoSplitter.Split(value, cancellationToken);
+
+                if (divisor <= BigInteger.One || divisor >= value || value % divisor != 0)
+                    continue;
+
+                BigInteger other = value / divisor;
+                // Push smaller first so larger factor is popped and tested first.
+                if (divisor <= other)
+                {
+                    stack.Push(divisor);
+                    stack.Push(other);
+                }
+                else
+                {
+                    stack.Push(other);
+                    stack.Push(divisor);
+                }
             }
         }
 
@@ -95,59 +195,19 @@ public sealed class PocklingtonPrimalityProver
         return false;
     }
 
-    private IEnumerable<BigInteger> FactorForProof(BigInteger n, CancellationToken cancellationToken)
-    {
-        var stack = new Stack<BigInteger>();
-        stack.Push(n);
-
-        while (stack.Count > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            BigInteger value = stack.Pop();
-            if (value == 1)
-                continue;
-
-            foreach (int p in PrimeUtilities.GenerateSmallPrimes(10_000))
-            {
-                if (value % p != 0)
-                    continue;
-
-                do
-                {
-                    yield return p;
-                    value /= p;
-                }
-                while (value % p == 0);
-            }
-
-            if (value == 1)
-                continue;
-
-            if (_probablePrimeTest.IsProbablePrime(value))
-            {
-                yield return value;
-                continue;
-            }
-
-            BigInteger divisor = _rhoSplitter.Split(value, cancellationToken);
-            if (divisor <= 1 || divisor >= value || value % divisor != 0)
-                yield break;
-
-            stack.Push(divisor);
-            stack.Push(value / divisor);
-        }
-    }
-
     private static bool TryFindWitness(BigInteger n, BigInteger q, out BigInteger witness)
     {
+        BigInteger nMinusOne = n - BigInteger.One;
+        BigInteger quotient = nMinusOne / q;
+
         for (int a = 2; a < 10_000; a++)
         {
             BigInteger candidate = a;
-            if (BigInteger.ModPow(candidate, n - 1, n) != 1)
+            if (BigInteger.ModPow(candidate, nMinusOne, n) != BigInteger.One)
                 continue;
 
-            BigInteger test = BigInteger.ModPow(candidate, (n - 1) / q, n) - 1;
-            if (BigInteger.GreatestCommonDivisor(test, n) == 1)
+            BigInteger test = BigInteger.ModPow(candidate, quotient, n) - BigInteger.One;
+            if (BigInteger.GreatestCommonDivisor(test, n) == BigInteger.One)
             {
                 witness = candidate;
                 return true;
@@ -156,34 +216,5 @@ public sealed class PocklingtonPrimalityProver
 
         witness = BigInteger.Zero;
         return false;
-    }
-
-    private static BigInteger IntegerSqrt(BigInteger n)
-    {
-        if (n < 2)
-            return n;
-
-        BigInteger x = BigInteger.One << ((BitLength(n) + 1) / 2);
-        while (true)
-        {
-            BigInteger y = (x + n / x) >> 1;
-            if (y >= x)
-                return x;
-            x = y;
-        }
-    }
-
-    private static int BitLength(BigInteger n)
-    {
-        byte[] bytes = n.ToByteArray(isUnsigned: true, isBigEndian: true);
-        int bits = (bytes.Length - 1) * 8;
-        byte top = bytes[0];
-        while (top != 0)
-        {
-            bits++;
-            top >>= 1;
-        }
-
-        return bits;
     }
 }
